@@ -1,4 +1,4 @@
-# Alpha Airdrop Watcher  (Windows PowerShell 5.1, no dependencies)
+﻿# Alpha Airdrop Watcher  (Windows PowerShell 5.1, no dependencies)
 # Polls the public Binance announcement API and pushes Alpha / airdrop notices to your phone.
 # Read-only: no API key, no orders, no account access.
 #
