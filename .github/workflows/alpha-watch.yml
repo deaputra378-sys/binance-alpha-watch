@@ -1,0 +1,56 @@
+name: Binance Alpha Watch
+
+on:
+  schedule:
+    # GitHub Actions cron uses UTC; every 5 minutes (minimum interval).
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+    inputs:
+      test_push:
+        description: "Only send a test push (do not scan)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: alpha-watch
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Send test push
+        if: ${{ inputs.test_push == true }}
+        shell: cmd
+        env:
+          ALPHA_PUSHPLUS_TOKENS: ${{ secrets.PUSHPLUS_TOKENS }}
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File .\alpha_watch.ps1 -TestPush
+
+      - name: Scan and push
+        if: ${{ inputs.test_push != true }}
+        shell: cmd
+        env:
+          ALPHA_PUSHPLUS_TOKENS: ${{ secrets.PUSHPLUS_TOKENS }}
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File .\alpha_watch.ps1 -Once
+
+      - name: Commit state
+        if: ${{ inputs.test_push != true }}
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # Weekly heartbeat: keeps GitHub from disabling the schedule after 60 days without repo activity.
+          if [ ! -f .heartbeat ] || [ $(( $(date +%s) - $(date -r .heartbeat +%s) )) -gt 604800 ]; then
+            date -u +"%Y-%m-%dT%H:%M:%SZ" > .heartbeat
+          fi
+          git add alpha_seen.json alpha_tokens.json alpha_airdrops.json alpha_hits.csv .heartbeat
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: update watch state [skip ci]"
+            git push
+          fi
