@@ -1,4 +1,4 @@
-﻿# Alpha Airdrop Watcher  (Windows PowerShell 5.1, no dependencies)
+# Alpha Airdrop Watcher  (Windows PowerShell 5.1, no dependencies)
 # Polls the public Binance announcement API and pushes Alpha / airdrop notices to your phone.
 # Read-only: no API key, no orders, no account access.
 #
@@ -30,12 +30,14 @@ $StateFile = Join-Path $ScriptDir 'alpha_seen.json'
 $TokenStateFile = Join-Path $ScriptDir 'alpha_tokens.json'
 $HitLog    = Join-Path $ScriptDir 'alpha_hits.csv'
 $TokenApiUrl = 'https://www.binance.com/bapi/defi/v1/public/wallet-direct/buw/wallet/cex/alpha/all/token/list'
-$AirApiUrl = 'https://alpha123.uk/api/data'
+$AirApiUrl = 'https://www.binance.com/bapi/defi/v1/friendly/wallet-direct/buw/growth/query-alpha-airdrop'
 $AirStateFile = Join-Path $ScriptDir 'alpha_airdrops.json'
 $ConfigFile = Join-Path $ScriptDir 'alpha_config.json'
 $ApiUrl    = 'https://www.binance.com/bapi/composite/v1/public/cms/article/list/query?type=1&pageNo=1&pageSize=20'
 $UA        = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36'
 $NL        = [Environment]::NewLine
+
+function Get-CnNow { return (Get-Date).ToUniversalTime().AddHours(8) }
 
 # ---------------------------------------------------------------- config
 
@@ -337,10 +339,10 @@ function Save-Seen($Seen) {
 function Invoke-Scan($Seen, [bool]$Bootstrap, $Cfg) {
     try { $articles = Get-Articles }
     catch {
-        Write-Host ('[{0}] fetch failed: {1}' -f (Get-Date -Format 'HH:mm:ss'), $_.Exception.Message) -ForegroundColor Red
+        Write-Host ('[{0}] fetch failed: {1}' -f ((Get-CnNow).ToString('HH:mm:ss')), $_.Exception.Message) -ForegroundColor Red
         return $Seen
     }
-    $stamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+    $stamp = (Get-CnNow).ToString('yyyy-MM-dd HH:mm:ss')
     $newHits = @()
     $newKeys = @()
     foreach ($a in $articles) {
@@ -408,10 +410,10 @@ function Save-TokenSeen($Ids) {
 function Invoke-TokenScan($Seen, [bool]$Bootstrap, $Cfg) {
     try { $tokens = Get-AlphaTokens }
     catch {
-        Write-Host ('[' + (Get-Date -Format 'HH:mm:ss') + '] alpha token fetch failed: ' + $_.Exception.Message) -ForegroundColor Red
+        Write-Host ('[' + ((Get-CnNow).ToString('HH:mm:ss')) + '] alpha token fetch failed: ' + $_.Exception.Message) -ForegroundColor Red
         return $Seen
     }
-    $stamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+    $stamp = (Get-CnNow).ToString('yyyy-MM-dd HH:mm:ss')
     $newOnes = @()
     $newKeys = @()
     foreach ($t in $tokens) {
@@ -430,7 +432,7 @@ function Invoke-TokenScan($Seen, [bool]$Bootstrap, $Cfg) {
         foreach ($t in $newOnes) {
             $lt = '未知'
             if ($t.listingTime) {
-                try { $lt = [datetimeoffset]::FromUnixTimeMilliseconds([int64]$t.listingTime).ToLocalTime().ToString('yyyy-MM-dd HH:mm') } catch { $lt = '未知' }
+                try { $lt = [datetimeoffset]::FromUnixTimeMilliseconds([int64]$t.listingTime).UtcDateTime.AddHours(8).ToString('yyyy-MM-dd HH:mm') } catch { $lt = '未知' }
             }
             $air = '无'; if ($t.onlineAirdrop -eq $true) { $air = '有' }
             $tge = '无'; if ($t.onlineTge -eq $true) { $tge = '有' }
@@ -459,18 +461,22 @@ function Invoke-TokenScan($Seen, [bool]$Bootstrap, $Cfg) {
 # exposes a JSON endpoint. This is the source that answers "can I claim now".
 
 function Get-Airdrops {
-    $r = Invoke-WebRequest -Uri $AirApiUrl -UseBasicParsing -TimeoutSec 30 -Headers @{
+    $body = [System.Text.Encoding]::UTF8.GetBytes('{"page":1,"rows":20}')
+    $r = Invoke-WebRequest -Uri $AirApiUrl -Method Post -Body $body -ContentType 'application/json' -UseBasicParsing -TimeoutSec 30 -Headers @{
         'User-Agent' = $UA
         'Accept'     = 'application/json'
-        'Referer'    = 'https://alpha123.uk/'
-        'Origin'     = 'https://alpha123.uk'
+        'Referer'    = 'https://www.binance.com/'
+        'Origin'     = 'https://www.binance.com'
     }
     $d = ([System.Text.Encoding]::UTF8.GetString($r.RawContentStream.ToArray()) | ConvertFrom-Json)
-    return @($d.airdrops)
+    if (-not $d.success) { throw ('airdrop api error: ' + $d.message) }
+    return @($d.data.configs)
 }
 
 function Get-AirdropKey($a) {
-    return ((@($a.token, $a.type, $a.phase, $a.date, $a.time, $a.points, $a.status) -join '|'))
+    $pts = ''
+    if ($null -ne $a.pointsThreshold) { $pts = [string][math]::Round([double]$a.pointsThreshold) }
+    return ((@($a.configId, $a.activityType, $a.tokenSymbol, $pts, $a.claimStartTime, $a.status) -join '|'))
 }
 
 function Load-AirSeen {
@@ -479,8 +485,13 @@ function Load-AirSeen {
         $raw = Get-Content $AirStateFile -Raw -Encoding UTF8
         if ([string]::IsNullOrWhiteSpace($raw)) { return @() }
         $obj = ConvertFrom-Json $raw
-        if ($obj.keys) { return @($obj.keys) }
-        return @($obj)
+        $keys = @()
+        if ($obj.keys) { $keys = @($obj.keys) } else { $keys = @($obj) }
+        # old alpha123.uk keys look like "TOKEN|type|..."; ignore them so the first
+        # official-API run builds a fresh baseline instead of pushing history.
+        $valid = @($keys | Where-Object { $_ -match '^[0-9a-f]{32}\|' })
+        if ($keys.Count -gt 0 -and $valid.Count -eq 0) { return @() }
+        return $valid
     } catch { return @() }
 }
 
@@ -494,10 +505,10 @@ function Save-AirSeen($Keys) {
 function Invoke-AirdropScan($Seen, [bool]$Bootstrap, $Cfg) {
     try { $items = Get-Airdrops }
     catch {
-        Write-Host ('[' + (Get-Date -Format 'HH:mm:ss') + '] airdrop fetch failed: ' + $_.Exception.Message) -ForegroundColor Red
+        Write-Host ('[' + ((Get-CnNow).ToString('HH:mm:ss')) + '] airdrop fetch failed: ' + $_.Exception.Message) -ForegroundColor Red
         return $Seen
     }
-    $stamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+    $stamp = (Get-CnNow).ToString('yyyy-MM-dd HH:mm:ss')
     $newOnes = @()
     $newKeys = @()
     foreach ($a in $items) {
@@ -515,30 +526,32 @@ function Invoke-AirdropScan($Seen, [bool]$Bootstrap, $Cfg) {
         $lines = @('【币安 Alpha 空投】' + $stamp)
         foreach ($a in $newOnes) {
             $when = '待公布'
-            if ($a.date -or $a.time) { $when = (($a.date, $a.time | Where-Object { $_ }) -join ' ') }
+            if ($a.claimStartTime) {
+                try { $when = [datetimeoffset]::FromUnixTimeMilliseconds([int64]$a.claimStartTime).UtcDateTime.AddHours(8).ToString('yyyy-MM-dd HH:mm') + '（北京时间）' } catch { $when = '待公布' }
+            }
             $pts = '待公布'
-            if ($a.points) { $pts = [string]$a.points + ' 分' }
-            $typeTxt = [string]$a.type
-            if ($a.pretge -eq $true) { $typeTxt = 'Pre-TGE 预售' }
-            elseif ($typeTxt -eq 'tge') { $typeTxt = 'TGE 代币生成' }
-            elseif ($typeTxt -eq 'airdrop') { $typeTxt = '空投' }
+            if ($null -ne $a.pointsThreshold) { $pts = [string][math]::Round([double]$a.pointsThreshold) + ' 分' }
+            if ($null -ne $a.secondPointsThreshold -and [double]$a.secondPointsThreshold -gt 0) { $pts = $pts + '（二阶段 ' + [math]::Round([double]$a.secondPointsThreshold) + ' 分）' }
+            $typeTxt = '空投'
+            if ($a.activityType -eq 'tge') { $typeTxt = 'TGE' }
+            elseif ($a.activityType -eq 'presale' -or $a.activityType -eq 'pretge') { $typeTxt = 'Pre-TGE' }
             $statTxt = [string]$a.status
-            if ($statTxt -eq 'announced') { $statTxt = '已公告' }
-            elseif ($statTxt -eq 'claimable' -or $statTxt -eq 'live') { $statTxt = '可领取' }
-            elseif ($statTxt -eq 'ended') { $statTxt = '已结束' }
-            $lines += ('● ' + $a.token + '（' + $a.name + '）')
-            $lines += ('   类型：' + $typeTxt + '　｜　状态：' + $statTxt + '　｜　第 ' + $a.phase + ' 期')
+            if ($statTxt -eq 'ended') { $statTxt = '已结束' }
+            elseif ($statTxt -eq 'ongoing' -or $statTxt -eq 'claimable' -or $statTxt -eq 'live') { $statTxt = '可领取' }
+            elseif ($statTxt -eq 'upcoming' -or $statTxt -eq 'announced') { $statTxt = '即将开始' }
+            $lines += ('● ' + $a.tokenSymbol + '（' + $a.configName + '）')
+            $lines += ('   类型：' + $typeTxt + '　｜　状态：' + $statTxt)
             $lines += ('   领取时间：' + $when)
             $lines += ('   门槛积分：' + $pts)
-            if ($a.amount) { $lines += ('   奖励数量：' + $a.amount) }
+            if ($null -ne $a.airdropAmount) { $lines += ('   奖励数量：' + [math]::Round([double]$a.airdropAmount) + ' ' + $a.tokenSymbol) }
+            if ($null -ne $a.deductPoints) { $lines += ('   消耗积分：' + [math]::Round([double]$a.deductPoints)) }
             $flags = @()
-            if ($a.pretge -eq $true) { $flags += 'Pre-TGE' }
-            if ($a.bctge -eq $true) { $flags += 'BC-TGE' }
-            if ($a.box -eq $true) { $flags += '盲盒' }
-            if ($a.futures_listed -eq $true) { $flags += '已上合约' }
+            if ($a.twoStageFlag -eq $true) { $flags += '两阶段' }
+            if ($a.hasBonusChance -eq $true) { $flags += '额外加成' }
+            if ($a.contractAddress) { $flags += ('合约 ' + $a.contractAddress) }
             if ($flags.Count -gt 0) { $lines += ('   标记：' + ($flags -join '、')) }
         }
-        $lines += '（数据来源：alpha123.uk 第三方，仅供参考）'
+        $lines += '（数据来源：币安 Alpha 活动官方接口）'
         $msg = $lines -join $NL
         Write-Host $msg -ForegroundColor Green
         if (Send-Push $Cfg $msg) {
@@ -565,7 +578,7 @@ if ($TestPush) {
     Write-Host '--- push target test ---' -ForegroundColor Cyan
     $targets = @(Get-PushTargets $cfg)
     foreach ($t in $targets) { Write-Host ('  configured: ' + $t.Kind + '  ' + $t.Url) }
-    $sample = '【币安 Alpha 推送测试】' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + $NL + '如果你在手机上看到这条，说明推送配置成功。'
+    $sample = '【币安 Alpha 推送测试】' + ((Get-CnNow).ToString('yyyy-MM-dd HH:mm:ss')) + $NL + '如果你在手机上看到这条，说明推送配置成功。'
     $res = Send-Push $cfg $sample
     if (-not $res) { Write-Host 'no channel succeeded' -ForegroundColor Red }
     return
